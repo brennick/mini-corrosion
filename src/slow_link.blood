@@ -1,0 +1,55 @@
+/// Piece 10: on a slow link, send only what the receiver isn't known to have, most useful first.
+namespace minicorrosion
+
+/// An item's place in the queue. Lower goes first, compared field by field.
+@derive(Copy, Eq, Ord, Show)
+pub struct Turn { pub group: u64, pub time_lost: u64, pub index: u64 }
+
+/// Labels first, then whatever stays true longest. The link may drop at any moment, so each report
+/// sent should be the one that would do the most good if it were the last.
+pub fn Item.turn(item: Item, index: u64) -> Turn {
+    let group: u64 = if item.key.attribute == .Label { 0 } else { 1 }
+    // An item that never expires loses no time, so it goes before any that do.
+    let time_lost = std.u64.MAX - item.seconds_left.unwrap_or(std.u64.MAX)
+    Turn { group, time_lost, index }
+}
+
+/// Everything the receiver isn't known to have, without asking it first.
+pub fn Store.missing(s: Store, receiver: Node) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for e in s.fields.entries() {
+        let holder = Holder { node: receiver, key: e.0.clone() }
+        let has_it = if s.known.lookup(holder) is .Some(version) { version >= e.1.version } else { false }
+        let item = s.item(e.0, e.1)
+        if !has_it && item.seconds_left != .Some(0) { items.push(item) }
+    }
+    items
+}
+
+test "labels go first, then deletes, then the headings that last longest" {
+    let outbox = Outbox.new(60)
+    let tower = Store.new(.Tower)
+    tower.delete("boat 7", .Tower)
+    tower.edit_for("boat 1", .Heading, "east", .Tower, 300)
+    tower.edit_for("boat 2", .Heading, "east", .Tower, 20)
+    tower.edit("boat 40", .Label, "hostile", .Tower)
+    for item in tower.missing(.Command) { outbox.add(item, 0) }
+    assert [item.key.boat.clone() for item in outbox.due(0, 3)] == ["boat 40", "boat 7", "boat 1"]
+    assert [item.key.boat.clone() for item in outbox.due(0, 3)] == ["boat 2"]
+}
+
+test "only what the receiver isn't known to have is sent, and nothing expired" {
+    let vehicle = Store.new(.Vehicle)
+    let command = Store.new(.Command)
+    vehicle.edit("boat 1", .Label, "friendly", .Vehicle)
+    vehicle.edit("boat 2", .Label, "friendly", .Vehicle)
+    let clean = Radio.new(1, 0, 0)
+    sync_once(mut command, mut vehicle, mut clean)
+    assert vehicle.missing(.Command).is_empty()
+
+    vehicle.edit("boat 2", .Label, "hostile", .Vehicle)
+    vehicle.edit_for("boat 3", .Heading, "east", .Vehicle, 10)
+    vehicle.edit_for("boat 4", .Heading, "west", .Vehicle, 30)
+    vehicle.clock = 10
+    assert [item.key.boat.clone() for item in vehicle.missing(.Command)] == ["boat 2", "boat 4"]
+}

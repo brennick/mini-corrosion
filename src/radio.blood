@@ -1,0 +1,56 @@
+/// A pretend radio for demos and tests. It loses messages at random and can start out down.
+namespace minicorrosion
+
+/// The sizes we assume for one report, and for one entry in a list of versions.
+pub const REPORT_BYTES: u64 = 40
+pub const VERSION_BYTES: u64 = 20
+
+pub struct Radio {
+    priv random: std.rand.Rng,
+    priv lose_percent: u64,
+    priv up_at: u64,
+    priv bytes_per_second: Option<u64> = .None,
+    priv unused_bytes: u64 = 0,
+}
+
+pub fn Radio.new(seed: u64, lose_percent: u64, up_at: u64) -> Radio {
+    Radio { random: std.rand.seeded(seed), lose_percent, up_at }
+}
+
+/// A slow radio that loses nothing.
+pub fn Radio.slow(bytes_per_second: u64) -> Radio {
+    Radio { random: std.rand.seeded(1), lose_percent: 0, up_at: 0, bytes_per_second: .Some(bytes_per_second) }
+}
+
+/// How many reports fit in the next second. Acks aren't counted.
+fn Radio.room(mut r: Radio) -> u64 {
+    if r.bytes_per_second is .Some(speed) {
+        let bytes = r.unused_bytes + speed
+        r.unused_bytes = bytes % REPORT_BYTES
+        bytes / REPORT_BYTES
+    } else {
+        NO_LIMIT
+    }
+}
+
+pub fn Radio.gets_through(mut r: Radio, now: u64) -> bool {
+    now >= r.up_at && r.random.below(100) >= r.lose_percent
+}
+
+/// Sends what is due and fits in this second, and brings back the acks. Returns one line per message.
+pub fn exchange(mut outbox: Outbox, mut store: Store, mut radio: Radio, now: u64) -> Vec<str> {
+    let log: Vec<str> = []
+    for item in outbox.due(now, radio.room()) {
+        let result = "LOST"
+        if radio.gets_through(now) {
+            let ack = store.merge(item)
+            result = "arrived, ack LOST"
+            if radio.gets_through(now) {
+                outbox.confirm(ack)
+                result = "arrived, ack arrived"
+            }
+        }
+        log.push("${now}s: sent ${show(item.field)}: $result")
+    }
+    log
+}

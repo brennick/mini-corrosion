@@ -1,0 +1,69 @@
+/// Pieces 2 and 3: nodes merge field by field, using a version and then a ranking.
+namespace minicorrosion
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Node { Vehicle, Tower, Command }
+
+/// Who wins a tie. Every node needs a different rank.
+pub fn Node.rank(n: Node) -> u64 {
+    match n {
+        .Vehicle => 1
+        .Tower => 2
+        .Command => 3
+    }
+}
+
+/// The version counts how many times this field has been set. It is not a clock.
+/// The writer is the node that set this value, not the node that passed it on.
+@derive(Eq, Show)
+pub struct Field { pub value: str, pub version: u64, pub writer: Node }
+
+@derive(Eq, Show)
+pub struct Boat { pub label: Field, pub heading: Field }
+
+pub fn Field.new(value: str, writer: Node) -> Field {
+    Field { value: value.clone(), version: 1, writer: writer }
+}
+
+pub fn Field.edit(old: Field, value: str, writer: Node) -> Field {
+    Field { value: value.clone(), version: old.version + 1, writer: writer }
+}
+
+/// Which edit a field holds, without its value. This is all it takes to pick a winner.
+@derive(Copy, Eq, Show)
+pub struct Stamp { pub version: u64, pub writer: Node }
+
+pub fn Field.stamp(f: Field) -> Stamp { Stamp { version: f.version, writer: f.writer } }
+
+/// The higher version wins. On a tie, the higher-ranked writer wins.
+pub fn Stamp.beats(a: Stamp, b: Stamp) -> bool {
+    if a.version == b.version { a.writer.rank() > b.writer.rank() } else { a.version > b.version }
+}
+
+pub fn winner(mine: Field, theirs: Field) -> Field {
+    if theirs.stamp().beats(mine.stamp()) { theirs.clone() } else { mine.clone() }
+}
+
+pub fn merge(mine: Boat, theirs: Boat) -> Boat {
+    Boat {
+        label: winner(mine.label, theirs.label),
+        heading: winner(mine.heading, theirs.heading),
+    }
+}
+
+test "both nodes pick the same winner on a tie" {
+    let start = Field.new("north", .Tower)
+    let east = start.edit("east", .Tower)
+    let south = start.edit("south", .Command)
+    assert winner(east, south) == south
+    assert winner(south, east) == south
+}
+
+test "repeats and arrival order change nothing" {
+    let north = Field.new("north", .Tower)
+    let east = north.edit("east", .Tower)
+    let south = north.edit("south", .Command)
+    assert winner(winner(north, east), south) == south
+    assert winner(winner(south, east), north) == south
+    assert winner(winner(east, south), south) == south
+}

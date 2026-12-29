@@ -1,0 +1,118 @@
+/// Piece 4: keep sending an edit until the other node confirms it.
+/// Nothing here knows about radios. It says what to send, and is told what was confirmed.
+namespace minicorrosion
+
+/// "I have this version of this attribute, or a newer one."
+@derive(Eq, Show)
+pub struct Ack { pub key: Key, pub version: u64 }
+
+/// An edit that hasn't been confirmed yet. Times are in seconds.
+priv struct Pending { item: Item, added: u64, wait: u64, next_send: u64 }
+
+/// The room on a link that can carry everything.
+pub const NO_LIMIT: u64 = std.u64.MAX
+
+/// What one node still has to get across to one other node.
+pub struct Outbox { priv pending: Vec<Pending>, priv max_wait: u64 }
+
+pub fn Outbox.new(max_wait: u64) -> Outbox { Outbox { pending: [], max_wait } }
+
+/// Queues an edit. It replaces an older edit of the same attribute, so only the latest is retried.
+pub fn Outbox.add(mut o: Outbox, item: Item, now: u64) {
+    o.confirm(Ack { key: item.key.clone(), version: item.field.version })
+    o.pending.push(Pending { item: item.clone(), added: now, wait: 1, next_send: now })
+}
+
+/// What to send now if there is only room for so many items, most useful first. Each wait is twice
+/// as long as the last, up to the maximum. An expired item is dropped.
+pub fn Outbox.due(mut o: Outbox, now: u64, room: u64) -> Vec<Item> {
+    let still_waiting: Vec<Pending> = []
+    let turns: Vec<Turn> = []
+    for p in move std.mem.take(mut o.pending) {
+        let item = p.item_at(now)
+        if item.seconds_left == .Some(0) { continue }
+        if p.next_send <= now { turns.push(item.turn(still_waiting.len())) }
+        still_waiting.push(p)
+    }
+    turns.sort()
+
+    let items: Vec<Item> = []
+    for turn in turns {
+        if items.len() == room { break }
+        let i = turn.index
+        items.push(still_waiting[i].item_at(now))
+        still_waiting[i].next_send = now + still_waiting[i].wait
+        still_waiting[i].wait = std.num.min(still_waiting[i].wait * 2, o.max_wait)
+    }
+    o.pending = still_waiting
+    items
+}
+
+/// The item as it is now. The time it has spent waiting here comes off its seconds left.
+fn Pending.item_at(p: Pending, now: u64) -> Item {
+    let item = p.item.clone()
+    if item.seconds_left is .Some(seconds) {
+        item.seconds_left = .Some(seconds.saturating_sub(now - p.added))
+    }
+    item
+}
+
+/// Stops retrying this version of this attribute, and anything older.
+pub fn Outbox.confirm(mut o: Outbox, ack: Ack) {
+    let still_waiting: Vec<Pending> = []
+    for p in move std.mem.take(mut o.pending) {
+        let confirmed = p.item.key == ack.key && p.item.field.version <= ack.version
+        if !confirmed { still_waiting.push(p) }
+    }
+    o.pending = still_waiting
+}
+
+pub fn Outbox.is_empty(o: Outbox) -> bool { o.pending.len() == 0 }
+
+test "an item that arrives twice changes nothing and is confirmed again" {
+    let store = Store.new(.Command)
+    let item = Item { key: heading("boat"), field: Field.new("east", .Tower) }
+    let first = store.merge(item)
+    let after_first = store.fields.clone()
+    assert store.merge(item) == first
+    assert store.fields == after_first
+}
+
+test "an ack only stops its own attribute, up to its own version" {
+    let v2 = Field.new("east", .Tower).edit("southeast", .Tower)
+    let v3 = v2.edit("south", .Tower)
+    let outbox = Outbox.new(60)
+    outbox.add(Item { key: heading("boat"), field: v2.clone() }, 0)
+    outbox.add(Item { key: heading("boat"), field: v3.clone() }, 0)
+
+    outbox.confirm(Ack { key: heading("boat"), version: 2 })
+    outbox.confirm(Ack { key: Key { boat: "boat", attribute: .Label, writer: .Tower }, version: 3 })
+    outbox.confirm(Ack { key: heading("another boat"), version: 3 })
+    assert outbox.due(0, NO_LIMIT) == [Item { key: heading("boat"), field: v3.clone() }]
+
+    outbox.confirm(Ack { key: heading("boat"), version: 3 })
+    assert outbox.is_empty()
+}
+
+test "the last edit always arrives when half of all messages are lost" (seed: u64) {
+    for run in 0..100 {
+        let radio = Radio.new(seed * 100 + run, 50, 0)
+        let store = Store.new(.Command)
+        store.edit("boat", .Heading, "north", .Tower)
+        let sent = store.fields.get(heading("boat"))?.edit("east", .Tower).edit("south", .Tower)
+        let outbox = Outbox.new(60)
+        outbox.add(Item { key: heading("boat"), field: sent.clone() }, 0)
+        for now in 0..10000 { let _ = exchange(mut outbox, mut store, mut radio, now) }
+        assert store.fields.get(heading("boat"))? == sent
+        assert outbox.is_empty()
+    }
+}
+
+test "an expired report is no longer sent, but one that never expires is" {
+    let label = Key { boat: "boat", attribute: .Label, writer: .Tower }
+    let outbox = Outbox.new(60)
+    outbox.add(Item { key: heading("boat"), field: Field.new("east", .Tower), seconds_left: .Some(300) }, 1000)
+    outbox.add(Item { key: label.clone(), field: Field.new("cargo ship", .Tower) }, 1000)
+    assert outbox.due(1299, NO_LIMIT).len() == 2
+    assert [item.key.clone() for item in outbox.due(1300, NO_LIMIT)] == [label.clone()]
+}

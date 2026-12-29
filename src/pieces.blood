@@ -1,0 +1,456 @@
+/// One demo for each piece, from the first idea that failed to the last. Run with `blood run -- pieces`.
+namespace minicorrosion
+
+fn all_pieces() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    newest_boat_wins()?
+    std.sys.Stdio.write_out("\n")?
+    different_fields()?
+    std.sys.Stdio.write_out("\n")?
+    same_field()?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("== Piece 4: each edit is sent once ==\n")?
+    send_once("Case A: v3 is lost", 3)?
+    send_once("Case B: v4 is lost", 4)?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("== Piece 4: retry until confirmed ==\n")?
+    lossy_radio()?
+    long_outage("Waits keep doubling", std.u64.MAX)?
+    long_outage("Waits stop at 60s", 60)?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("== Piece 5: catching up ==\n")?
+    catch_up()?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("== Piece 6: deletes ==\n")?
+    delete_boat("The operator removes boat 7 and keeps nothing", false)?
+    delete_boat("The operator marks boat 7 as deleted", true)?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("== Piece 7: a busy sensor against an operator ==\n")?
+    one_shared_label()?
+    a_report_from_each()?
+    lost_sight()?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("== Piece 8: wrong clocks and expiry ==\n")?
+    std.sys.Stdio.write_out("A report good for 300s, and the tower's clock is wrong\n")?
+    wrong_clock("600s slow", NOON - 600)?
+    wrong_clock("right", NOON)?
+    wrong_clock("600s fast", NOON + 600)?
+    std.sys.Stdio.write_out("The same report, delivered late by the retries\n")?
+    late_report(120)?
+    late_report(6 * 60 * 60)?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("== Piece 9: relaying through a neighbor ==\n")?
+    behind_a_hill()?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("== Piece 10: a very slow link ==\n")?
+    slow_link()?
+}
+
+/// Piece 1's idea of a boat: one record, with one time for all of it.
+@derive(Eq, Show)
+struct WholeBoat { label: str, heading: str, edited_at: u64 }
+
+fn newest(mine: WholeBoat, theirs: WholeBoat) -> WholeBoat {
+    if theirs.edited_at > mine.edited_at { theirs.clone() } else { mine.clone() }
+}
+
+/// Piece 1: the same edits as piece 2, but the newest copy replaces the whole boat, so the turn is lost.
+fn newest_boat_wins() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("== Piece 1: the newest copy of the whole boat wins ==\n")?
+    let start = WholeBoat { label: "unknown", heading: "north", edited_at: 0 }
+    print_whole("Start", start, start)?
+
+    let tower = WholeBoat { heading: "east", edited_at: 10, ..start.clone() }
+    let command = WholeBoat { label: "friendly", edited_at: 20, ..start.clone() }
+    print_whole("Link down", tower, command)?
+
+    print_whole("Link back", newest(tower, command), newest(command, tower))?
+}
+
+fn print_whole(title: str, tower: WholeBoat, command: WholeBoat) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$title\n")?
+    std.sys.Stdio.write_out("  tower:   ${tower.label}, heading ${tower.heading} (edited at ${tower.edited_at}s)\n")?
+    std.sys.Stdio.write_out("  command: ${command.label}, heading ${command.heading} (edited at ${command.edited_at}s)\n")?
+}
+
+/// Piece 2: the tower edits the heading and the operator edits the label.
+fn different_fields() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("== Piece 2: different fields ==\n")?
+    let start = Boat { label: Field.new("unknown", .Tower), heading: Field.new("north", .Tower) }
+
+    print_both("Start", start, start)?
+
+    // The link is down, so each node edits only its own copy.
+    let tower = Boat { heading: start.heading.edit("east", .Tower), ..start.clone() }
+    let command = Boat { label: start.label.edit("friendly", .Command), ..start.clone() }
+    print_both("Link down", tower, command)?
+
+    // The link is back. They swap boats and merge.
+    let tower_after = merge(tower, command)
+    let command_after = merge(command, tower)
+    print_both("Link back", tower_after, command_after)?
+}
+
+/// Piece 3: both nodes edit the heading while the link is down, then swap three times.
+fn same_field() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("== Piece 3: same field ==\n")?
+    let start = Boat { label: Field.new("unknown", .Tower), heading: Field.new("north", .Tower) }
+    print_both("Start", start, start)?
+
+    let tower = Boat { heading: start.heading.edit("east", .Tower), ..start.clone() }
+    let command = Boat { heading: start.heading.edit("south", .Command), ..start.clone() }
+    print_both("Link down", tower, command)?
+
+    for swap in 1..4 {
+        let tower_after = merge(tower, command)
+        let command_after = merge(command, tower)
+        tower = tower_after
+        command = command_after
+        print_both("Swap $swap", tower, command)?
+    }
+}
+
+/// Piece 4: the tower sends each edit once and never checks whether it arrived.
+fn send_once(title: str, lost_version: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$title\n")?
+    let tower = Field.new("north", .Tower)
+    let command = tower.clone()
+
+    for heading in ["east", "southeast", "south"] {
+        tower = tower.edit(heading, .Tower)
+        let arrived = tower.version != lost_version
+        if arrived { command = winner(command, tower) }
+        let result = if arrived { "arrived" } else { "LOST" }
+        std.sys.Stdio.write_out("  sent ${show(tower)}: $result, command shows ${show(command)}\n")?
+    }
+}
+
+/// The tower's report of a boat's heading.
+fn heading(boat: str) -> Key { Key { boat: boat.clone(), attribute: .Heading, writer: .Tower } }
+
+fn heading_of(s: Store, boat: str) -> str {
+    if s.fields.lookup(heading(boat)) is .Some(field) { show(field) } else { "nothing" }
+}
+
+/// Half of all messages are lost, acks included. The boat turns at 0, 4 and 8 seconds.
+fn lossy_radio() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Half of all messages are lost\n")?
+    let radio = Radio.new(1, 50, 0)
+    let tower = Field.new("north", .Tower)
+    let command = Store.new(.Command)
+    let outbox = Outbox.new(60)
+
+    for now in 0..120 {
+        if now == 0 { tower = tower.edit("east", .Tower) }
+        if now == 4 { tower = tower.edit("southeast", .Tower) }
+        if now == 8 { tower = tower.edit("south", .Tower) }
+        if now == 0 || now == 4 || now == 8 {
+            outbox.add(Item { key: heading("boat"), field: tower.clone() }, now)
+        }
+        for line in exchange(mut outbox, mut command, mut radio, now) {
+            std.sys.Stdio.write_out("  $line\n")?
+        }
+    }
+    std.sys.Stdio.write_out("  command shows ${heading_of(command, "boat")}\n")?
+}
+
+/// The boat turns while the link is down for 6 hours. How soon after that does the update arrive?
+fn long_outage(title: str, max_wait: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let six_hours: u64 = 6 * 60 * 60
+    let radio = Radio.new(1, 0, six_hours)
+    let command = Store.new(.Command)
+    let outbox = Outbox.new(max_wait)
+    outbox.add(Item { key: heading("boat"), field: Field.new("south", .Tower) }, 0)
+
+    let now: u64 = 0
+    let sent: u64 = 0
+    while !outbox.is_empty() {
+        sent = sent + exchange(mut outbox, mut command, mut radio, now).len()
+        now = now + 1
+    }
+    let late = now - 1 - six_hours
+    std.sys.Stdio.write_out("$title: arrived ${late}s after the link came back, $sent messages sent\n")?
+}
+
+/// Both nodes hold 1,000 boats and 3 differ. No retry list is left to say which ones.
+fn catch_up() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tower = Store.new(.Tower)
+    for n in 1..1001 {
+        tower.edit("boat $n", .Label, "unknown", .Tower)
+        tower.edit("boat $n", .Heading, "north", .Tower)
+    }
+    let command = Store { node: .Command, fields: tower.fields.clone() }
+
+    tower.edit("boat 1", .Heading, "south", .Tower)
+    command.edit("boat 2", .Label, "friendly", .Command)
+    tower.edit("boat 3", .Heading, "east", .Tower)
+    command.edit("boat 3", .Heading, "west", .Command)
+
+    print_sync("3 of 1000 boats differ", mut tower, mut command)?
+    print_sync("The same two nodes sync again", mut tower, mut command)?
+    let vehicle = Store.new(.Vehicle)
+    print_sync("A new vehicle joins", mut tower, mut vehicle)?
+}
+
+/// The operator deletes boat 7 while the link is down. The tower still tracks it and sees it turn.
+fn delete_boat(title: str, keep_marker: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tower = Store.new(.Tower)
+    tower.edit("boat 7", .Label, "unknown", .Tower)
+    tower.edit("boat 7", .Heading, "north", .Tower)
+    let command = Store { node: .Command, fields: tower.fields.clone() }
+
+    if keep_marker { command.delete("boat 7", .Command) } else { command.fields.clear() }
+    tower.edit("boat 7", .Heading, "east", .Tower)
+
+    std.sys.Stdio.write_out("$title\n")?
+    std.sys.Stdio.write_out("  link down: tower shows ${tower.boats()}, command shows ${command.boats()}\n")?
+    let radio = Radio.new(1, 0, 0)
+    sync_once(mut tower, mut command, mut radio)
+    std.sys.Stdio.write_out("  synced:    tower shows ${tower.boats()}, command shows ${command.boats()}\n")?
+}
+
+/// The old way: the operator and the tower both write to the same label.
+fn one_shared_label() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tower = Field.new("unknown", .Tower)
+    let command = tower.edit("friendly", .Command)
+    for minute in 1..11 { tower = tower.edit(tower_guess(minute), .Tower) }
+    std.sys.Stdio.write_out("One shared label\n  map shows ${show(winner(tower, command))}\n")?
+}
+
+/// The tower isn't sure until the tenth minute.
+fn tower_guess(minute: u64) -> str { if minute < 10 { "unknown" } else { "hostile" } }
+
+/// The new way: each node writes its own report, and the map picks which to show.
+fn a_report_from_each() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tower = Store.new(.Tower)
+    tower.edit("boat 12", .Label, "unknown", .Tower)
+    let command = Store { node: .Command, fields: tower.fields.clone() }
+
+    command.edit("boat 12", .Label, "friendly", .Command)
+    for minute in 1..11 { tower.edit("boat 12", .Label, tower_guess(minute), .Tower) }
+
+    let radio = Radio.new(1, 0, 0)
+    sync_once(mut tower, mut command, mut radio)
+    std.sys.Stdio.write_out("A label from each node\n")?
+    print_map(command, "boat 12", .Label)?
+}
+
+/// The operator fills in a heading while the tower can't see the boat.
+fn lost_sight() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let store = Store.new(.Command)
+    store.edit("boat 12", .Heading, "north", .Tower)
+    store.withdraw("boat 12", .Heading, .Tower)
+    store.edit("boat 12", .Heading, "south", .Command)
+    std.sys.Stdio.write_out("The tower loses sight, so the operator sets a heading\n")?
+    print_map(store, "boat 12", .Heading)?
+
+    store.edit("boat 12", .Heading, "east", .Tower)
+    std.sys.Stdio.write_out("The tower sees the boat again\n")?
+    print_map(store, "boat 12", .Heading)?
+}
+
+fn print_map(s: Store, boat: str, attribute: Attribute) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reports = s.reports(boat, attribute)
+    if reports.is_empty() { return }
+    std.sys.Stdio.write_out("  map shows ${show(reports[0])}\n")?
+    for other in s.disagreements(boat, attribute) {
+        std.sys.Stdio.write_out("  operator is told about ${show(other)}\n")?
+    }
+}
+
+const NOON: u64 = 12 * 60 * 60
+
+/// The tower reports at noon and is destroyed. How long does the command post show the report?
+fn wrong_clock(title: str, tower_clock: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // The old way: the tower sends a time on its own clock.
+    let valid_until = tower_clock + 300
+    let old_way = valid_until.saturating_sub(NOON)
+
+    // The new way: the tower sends how many seconds are left.
+    let tower = Store.new(.Tower)
+    tower.clock = tower_clock
+    tower.edit_for("boat 12", .Heading, "east", .Tower, 300)
+    let command = Store.new(.Command)
+    command.clock = NOON
+    let radio = Radio.new(1, 0, 0)
+    sync_once(mut tower, mut command, mut radio)
+    let new_way = seconds_shown(mut command)
+    std.sys.Stdio.write_out("  $title: \"valid until\" shows it for ${old_way}s, \"seconds left\" for ${new_way}s\n")?
+}
+
+/// The link is down when the tower reports, and the report waits to be retried.
+fn late_report(link_up_at: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tower = Store.new(.Tower)
+    tower.edit_for("boat 12", .Heading, "east", .Tower, 300)
+    let key = heading("boat 12")
+    let outbox = Outbox.new(60)
+    if tower.fields.lookup(key) is .Some(field) { outbox.add(tower.item(key, field), 0) }
+
+    let command = Store.new(.Command)
+    let radio = Radio.new(1, 0, link_up_at)
+    let now: u64 = 0
+    while !outbox.is_empty() {
+        command.clock = NOON + now
+        let _ = exchange(mut outbox, mut command, mut radio, now)
+        now = now + 1
+    }
+    let stopped = now - 1
+    if command.fields.contains(key) {
+        std.sys.Stdio.write_out("  arrives after ${stopped}s, then shown for ${seconds_shown(mut command)}s\n")?
+    } else {
+        std.sys.Stdio.write_out("  expires after ${stopped}s, so the retries stop and it never arrives\n")?
+    }
+}
+
+/// A hill blocks the tower from the command post. The vehicle reaches both, and syncs with the tower
+/// on odd minutes and the command post on even ones.
+fn behind_a_hill() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tower = Store.new(.Tower)
+    let vehicle = Store.new(.Vehicle)
+    let command = Store.new(.Command)
+    let label = Key { boat: "boat 12", attribute: .Label, writer: .Tower }
+    tower.edit_for("boat 12", .Heading, "east", .Tower, 300)
+    tower.edit("boat 12", .Label, "cargo ship", .Tower)
+    let outbox = Outbox.new(60)
+    for item in tower.send(tower.fields.keys()) { outbox.add(item, 0) }
+
+    let blocked = Radio.new(1, 100, 0)
+    let clear = Radio.new(1, 0, 0)
+    let sent: Vec<str> = []
+    let told: u64 = 0
+    for now in 0..30 * 60 {
+        tower.clock = now
+        vehicle.clock = now
+        command.clock = now
+        if now == 150 {
+            tower.edit("boat 12", .Label, "fishing boat", .Tower)
+            for item in tower.send([label.clone()]) { outbox.add(item, now) }
+            std.sys.Stdio.write_out("  12:02:30 tower changes the label to ${label_of(tower)}\n")?
+        }
+        for line in exchange(mut outbox, mut command, mut blocked, now) { sent.push(line.clone()) }
+        if now % 120 == 60 { sync_once(mut tower, mut vehicle, mut clear) }
+        if now % 120 == 0 { sync_once(mut command, mut vehicle, mut clear) }
+        outbox.confirm_known(tower, .Command)
+
+        if now == 120 {
+            let left = command.seconds_left(heading("boat 12")).unwrap_or(0)
+            std.sys.Stdio.write_out("  12:02:00 command has ${heading_of(command, "boat 12")}, ${left}s left\n")?
+            std.sys.Stdio.write_out("  12:02:00 command has ${label_of(command)}, never expires\n")?
+        }
+        let holder = Holder { node: .Command, key: label.clone() }
+        if tower.known.lookup(holder) is .Some(version) {
+            if version > told {
+                let next = if outbox.is_empty() { "stops" } else { "keeps sending ${label_of(tower)}" }
+                std.sys.Stdio.write_out("  12:0${now / 60}:00 tower hears that command has v$version of the label, and $next\n")?
+                told = version
+            }
+        }
+    }
+    for value in ["east", "cargo ship", "fishing boat"] {
+        let tries = [line.clone() for line in sent if line.contains(value)]
+        std.sys.Stdio.write_out("  by 12:30 tower sent $value ${tries.len()} times\n")?
+    }
+}
+
+fn label_of(s: Store) -> str {
+    let reports = s.reports("boat 12", .Label)
+    if reports.is_empty() { "nothing" } else { show(reports[0]) }
+}
+
+/// The vehicle has 1,002 reports that the command post needs, and 60 seconds of a link that carries
+/// 300 bytes per second.
+fn slow_link() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tower = Store.new(.Tower)
+    let vehicle = Store.new(.Vehicle)
+    let command = Store.new(.Command)
+    let clear = Radio.new(1, 0, 0)
+    for n in 0..1000 {
+        tower.edit_for("boat $n", .Heading, "east", .Tower, 300)
+        tower.edit("boat $n", .Label, "unknown", .Tower)
+    }
+    for round in 0..3 {
+        sync_once(mut tower, mut vehicle, mut clear)
+        sync_once(mut vehicle, mut command, mut clear)
+    }
+
+    // Ten minutes later the old headings have expired, and the tower tells the vehicle what's new.
+    let start: u64 = 600
+    tower.clock = start
+    vehicle.clock = start
+    command.clock = start
+    for n in 0..1000 { tower.edit_for("boat $n", .Heading, "west", .Tower, 5 + n * 296 / 1000) }
+    tower.edit("boat 40", .Label, "hostile", .Tower)
+    tower.delete("boat 7", .Tower)
+    sync_once(mut tower, mut vehicle, mut clear)
+
+    let reply = command.reply(vehicle.summary())
+    let versions = vehicle.summary().len() + vehicle.known.len() + reply.wanted.len() + command.known.len()
+    std.sys.Stdio.write_out("  a normal sync sends its first value after ${versions * VERSION_BYTES / 300}s\n")?
+
+    let outbox = Outbox.new(60)
+    for item in vehicle.missing(.Command) { outbox.add(item, start) }
+    let waiting = vehicle.missing(.Command).len()
+    let radio = Radio.slow(300)
+    let sent: u64 = 0
+    for now in start..start + 60 {
+        command.clock = now
+        sent = sent + exchange(mut outbox, mut command, mut radio, now).len()
+        if now == start { print_slow_link(command, 1)? }
+    }
+    std.sys.Stdio.write_out("  the link drops after 60s, with $sent of $waiting reports sent\n")?
+    for after in [60u64, 90, 120, 150] {
+        command.clock = start + after
+        print_slow_link(command, after)?
+    }
+}
+
+fn print_slow_link(command: Store, after: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let boats = command.boats()
+    let headings = [b.clone() for b in boats if !command.reports(b, .Heading).is_empty()]
+    let label = command.reports("boat 40", .Label)[0].value.clone()
+    let boat_7 = if boats.contains("boat 7") { "still on the map" } else { "gone" }
+    std.sys.Stdio.write_out("  ${after}s: ${headings.len()} boats have a heading, boat 40 is $label, boat 7 is $boat_7\n")?
+}
+
+/// Runs a node's clock forward until boat 12's heading is gone from its map.
+fn seconds_shown(mut s: Store) -> u64 {
+    let seconds: u64 = 0
+    while !s.reports("boat 12", .Heading).is_empty() {
+        s.clock = s.clock + 1
+        seconds = seconds + 1
+    }
+    seconds
+}
+
+fn print_sync(title: str, mut tower: Store, mut other: Store) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let summary = tower.summary()
+    let reply = other.reply(summary)
+    let answer = tower.send(reply.wanted)
+    tower.merge_all(reply.newer)
+    other.merge_all(answer)
+
+    std.sys.Stdio.write_out("$title\n")?
+    std.sys.Stdio.write_out("  1. tower lists ${summary.len()} versions, no values\n")?
+    std.sys.Stdio.write_out("  2. reply asks for ${reply.wanted.len()} values and sends ${reply.newer.len()} newer\n")?
+    std.sys.Stdio.write_out("  3. tower sends ${answer.len()} values\n")?
+    std.sys.Stdio.write_out("  both nodes match: ${tower.fields == other.fields}\n")?
+}
+
+fn print_both(title: str, tower: Boat, command: Boat) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$title\n")?
+    std.sys.Stdio.write_out("  tower:   ${describe(tower)}\n")?
+    std.sys.Stdio.write_out("  command: ${describe(command)}\n")?
+}
+
+fn describe(b: Boat) -> str {
+    "${show(b.label)}, heading ${show(b.heading)}"
+}
+
+fn show(f: Field) -> str { "${f.value} (v${f.version} by ${name(f.writer)})" }
+
+fn name(n: Node) -> str {
+    match n {
+        .Vehicle => "vehicle"
+        .Tower => "tower"
+        .Command => "command"
+    }
+}

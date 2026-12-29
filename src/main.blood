@@ -1,0 +1,113 @@
+/// The whole story in one run: two boats, three nodes, and a link that goes down.
+namespace minicorrosion
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.contains("pieces") { all_pieces()? } else { story(args.contains("timeline"))? }
+}
+
+/// A hill and a dead link keep the tower from ever reaching the command post directly. With timeline,
+/// it also prints what every map shows after each sync and each second, for the video.
+fn story(timeline: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tower = Store.new(.Tower)
+    let vehicle = Store.new(.Vehicle)
+    let command = Store.new(.Command)
+    let outbox = Outbox.new(60)
+    let clear = Radio.new(1, 0, 0)
+    let down = Radio.new(1, 100, 0)
+    let tries: u64 = 0
+
+    for now in 0..=12 * 60 {
+        tower.clock = now
+        vehicle.clock = now
+        command.clock = now
+
+        // The tower reports what it sees every minute. Each heading is good for five.
+        if now % 60 == 0 && now <= 10 * 60 {
+            tower.edit_for("boat 7", .Heading, "west", .Tower, 300)
+            tower.edit_for("boat 12", .Heading, if now < 120 { "east" } else { "south" }, .Tower, 300)
+            for item in tower.missing(.Command) { outbox.add(item, now) }
+        }
+        if now == 0 {
+            say("12:00  Every link is up. The tower reports two boats and all three nodes sync.")?
+            if timeline { print_maps(now, tries, tower, vehicle, command)? }
+            sync_once(mut tower, mut vehicle, mut clear)
+            if timeline { print_maps(now, tries, tower, vehicle, command)? }
+            sync_once(mut vehicle, mut command, mut clear)
+            print_node(tower)?
+            print_node(vehicle)?
+            print_node(command)?
+            say("12:01  The command post loses every link.")?
+        }
+        if now >= 60 { tries = tries + exchange(mut outbox, mut command, mut down, now).len() }
+        if now == 120 {
+            say("12:02  Both sides keep working. The tower sees boat 12 turn south and guesses it is hostile.")?
+            say("       The operator knows it is friendly, and removes boat 7.")?
+            tower.edit("boat 12", .Label, "hostile", .Tower)
+            for item in tower.missing(.Command) { outbox.add(item, now) }
+            command.edit("boat 12", .Label, "friendly", .Command)
+            command.delete("boat 7", .Command)
+            print_node(tower)?
+            print_node(command)?
+        }
+        if now == 8 * 60 {
+            say("12:08  The last heading the command post got is too old, so it stops showing it.")?
+            print_node(command)?
+        }
+        if now == 10 * 60 {
+            say("12:10  The vehicle drives to where it can reach both. It syncs with the tower, then the command post.")?
+            sync_once(mut tower, mut vehicle, mut clear)
+            if timeline { print_maps(now, tries, tower, vehicle, command)? }
+            // The command post speaks first, so its last message proves that it got the vehicle's.
+            sync_once(mut command, mut vehicle, mut clear)
+            print_node(command)?
+        }
+        if now == 12 * 60 {
+            let before = tries
+            sync_once(mut vehicle, mut tower, mut clear)
+            outbox.confirm_known(tower, .Command)
+            say("12:12  The vehicle syncs with the tower again.")?
+            print_node(tower)?
+            say("       The tower sent the command post $before messages and none arrived. Now it hears from the")?
+            say("       vehicle what the command post has. Left to send: ${tower.missing(.Command).len()}.")?
+            say("       All three nodes match: ${tower.fields == vehicle.fields && vehicle.fields == command.fields}")?
+        }
+        if timeline { print_maps(now, tries, tower, vehicle, command)? }
+    }
+}
+
+/// One line for the video: the second, messages tried, reports left to send, then each node's map.
+fn print_maps(now: u64, tries: u64, tower: Store, vehicle: Store, command: Store) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let left = tower.missing(.Command).len()
+    say("@|$now|$tries|$left|${map_line(tower)}|${map_line(vehicle)}|${map_line(command)}")?
+}
+
+/// Each boat as name,label,heading,disagreement. A missing part is left empty.
+fn map_line(s: Store) -> str {
+    let boats: Vec<str> = []
+    for boat in s.boats() {
+        let labels = s.reports(boat, .Label)
+        let headings = s.reports(boat, .Heading)
+        let label = if labels.is_empty() { "unknown" } else { labels[0].value.clone() }
+        let heading = if headings.is_empty() { "" } else { headings[0].value.clone() }
+        let others = ["the ${name(r.writer)} says ${r.value}" for r in s.disagreements(boat, .Label)]
+        boats.push("$boat,$label,$heading,${std.text.join(others, " and ")}")
+    }
+    std.text.join(boats, ";")
+}
+
+/// What one node's map shows.
+fn print_node(s: Store) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let boats: Vec<str> = []
+    for boat in s.boats() {
+        let labels = s.reports(boat, .Label)
+        let headings = s.reports(boat, .Heading)
+        let label = if labels.is_empty() { "unknown" } else { labels[0].value.clone() }
+        let heading = if headings.is_empty() { "no recent heading" } else { "heading ${headings[0].value}" }
+        let others = [", but the ${name(r.writer)} says ${r.value}" for r in s.disagreements(boat, .Label)]
+        boats.push("$boat is $label, $heading${std.text.join(others, "")}")
+    }
+    say("         ${name(s.node)}: ${std.text.join(boats, " | ")}")?
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }

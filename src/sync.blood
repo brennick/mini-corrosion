@@ -1,0 +1,165 @@
+/// Piece 5: two nodes find out what differs and swap only that, in three messages.
+/// Neither has to remember what it sent before.
+namespace minicorrosion
+
+/// "I have this edit of this attribute." It carries no value.
+@derive(Eq, Show)
+pub struct Have { pub key: Key, pub stamp: Stamp }
+
+/// "Send me these, and here is what I have that is newer than yours."
+@derive(Eq, Show)
+pub struct Reply { pub wanted: Vec<Key>, pub newer: Vec<Item> }
+
+/// Message 1: every attribute this node has, without values.
+pub fn Store.summary(s: Store) -> Vec<Have> {
+    [Have { key: e.0.clone(), stamp: e.1.stamp() } for e in s.fields.entries()]
+}
+
+/// Message 2: compare their summary with what this node has.
+pub fn Store.reply(s: Store, theirs: Vec<Have>) -> Reply {
+    let reply = Reply { wanted: [], newer: [] }
+    let listed: Map<Key, Stamp> = Map.new()
+    for have in theirs {
+        listed.insert(have.key.clone(), have.stamp)
+        let want = if s.fields.get_view(have.key) is .Some(mine) {
+            have.stamp.beats(mine.stamp())
+        } else {
+            true
+        }
+        if want { reply.wanted.push(have.key.clone()) }
+    }
+    for e in s.fields.entries() {
+        let newer = if listed.lookup(e.0) is .Some(stamp) { e.1.stamp().beats(stamp) } else { true }
+        if newer { reply.newer.push(s.item(e.0, e.1)) }
+    }
+    reply
+}
+
+/// Message 3: the values the other node asked for.
+pub fn Store.send(s: Store, wanted: Vec<Key>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for key in wanted {
+        if s.fields.lookup(key) is .Some(field) { items.push(s.item(key, field)) }
+    }
+    items
+}
+
+/// One sync over a radio. If a message is lost, the rest of this sync doesn't happen. The first two
+/// messages also carry what the sender knows about other nodes. The third proves that the second
+/// arrived. Nothing proves that the third did, so its sender finds out at the next sync.
+pub fn sync_once(mut a: Store, mut b: Store, mut radio: Radio) {
+    let summary = a.summary()
+    let a_known = a.known.clone()
+    if !radio.gets_through(0) { return }
+    b.learn_all(a_known)
+    for have in summary { b.learn(a.node, have.key, have.stamp.version) }
+
+    let reply = b.reply(summary)
+    let b_known = b.known.clone()
+    if !radio.gets_through(0) { return }
+    a.learn_all(b_known)
+    a.learn_from_reply(b.node, summary, reply)
+    a.merge_all(reply.newer)
+
+    let answer = a.send(reply.wanted)
+    if !radio.gets_through(0) { return }
+    for item in reply.newer { b.learn(a.node, item.key, item.field.version) }
+    b.merge_all(answer)
+}
+
+/// The other node has everything it sent, and everything in the summary it didn't ask for.
+fn Store.learn_from_reply(mut s: Store, from: Node, summary: Vec<Have>, reply: Reply) {
+    let wanted: Map<Key, bool> = Map.new()
+    for key in reply.wanted { wanted.insert(key.clone(), true) }
+    for have in summary {
+        if !wanted.contains(have.key) { s.learn(from, have.key, have.stamp.version) }
+    }
+    for item in reply.newer { s.learn(from, item.key, item.field.version) }
+}
+
+test "a sync keeps both reports, and a second one has nothing to send" {
+    let tower = Store.new(.Tower)
+    tower.edit("boat", .Heading, "north", .Tower)
+    let command = Store { node: .Command, fields: tower.fields.clone() }
+    tower.edit("boat", .Heading, "east", .Tower)
+    command.edit("boat", .Heading, "west", .Command)
+
+    let radio = Radio.new(1, 0, 0)
+    sync_once(mut tower, mut command, mut radio)
+    assert [r.value.clone() for r in tower.reports("boat", .Heading)] == ["east", "west"]
+    assert tower.fields == command.fields
+    assert command.reply(tower.summary()) == Reply { wanted: [], newer: [] }
+}
+
+test "nodes match after one clean sync, whatever was edited or lost before it" (seed: u64) {
+    for run in 0..50 {
+        let random = std.rand.seeded(seed * 100 + run)
+        let lossy = Radio.new(seed * 100 + run, 50, 0)
+        let tower = Store.new(.Tower)
+        let command = Store.new(.Command)
+        for step in 0..30 {
+            let boat = "boat ${random.below(4)}"
+            let attribute: Attribute = if random.below(2) == 0 { .Label } else { .Heading }
+            if random.below(20) == 0 { command.delete(boat, .Command) }
+            if random.below(2) == 0 {
+                tower.edit(boat, attribute, "tower edit $step", .Tower)
+            } else {
+                command.edit(boat, attribute, "command edit $step", .Command)
+            }
+            if random.below(5) == 0 { sync_once(mut tower, mut command, mut lossy) }
+        }
+        // What both should end up with: the winner of every field, wherever it was edited.
+        let expected = Store { node: .Tower, fields: tower.fields.clone() }
+        expected.merge_all(command.send(command.fields.keys()))
+        let deleted = [n for n in 0..4 if command.is_deleted("boat $n")]
+
+        // Either node may speak first.
+        let clean = Radio.new(seed, 0, 0)
+        if run % 2 == 0 {
+            sync_once(mut tower, mut command, mut clean)
+        } else {
+            sync_once(mut command, mut tower, mut clean)
+        }
+        assert tower.fields == expected.fields
+        assert command.fields == expected.fields
+        for n in deleted { assert !tower.boats().contains("boat $n") }
+    }
+}
+
+test "a deleted boat stays deleted, whoever speaks first and however busy the tower is" {
+    for tower_first in [true, false] {
+        let tower = Store.new(.Tower)
+        tower.edit("boat 7", .Heading, "north", .Tower)
+        let command = Store { node: .Command, fields: tower.fields.clone() }
+        command.delete("boat 7", .Command)
+        for turn in 0..50 { tower.edit("boat 7", .Heading, "turn $turn", .Tower) }
+
+        let radio = Radio.new(1, 0, 0)
+        if tower_first {
+            sync_once(mut tower, mut command, mut radio)
+        } else {
+            sync_once(mut command, mut tower, mut radio)
+        }
+        assert tower.boats().is_empty()
+        assert command.boats().is_empty()
+    }
+}
+
+test "a tower that restarts with no memory can still report something new" {
+    let tower = Store.new(.Tower)
+    for turn in 1..11 { tower.edit("boat 12", .Heading, "turn $turn", .Tower) }
+    tower.edit("boat 12", .Heading, "north", .Tower)
+    let command = Store { node: .Command, fields: tower.fields.clone() }
+    assert command.reports("boat 12", .Heading)[0].version == 11
+
+    // The tower crashes and loses everything, then sees the boat again.
+    tower = Store.new(.Tower)
+    tower.edit("boat 12", .Heading, "east", .Tower)
+
+    // It may take one sync for the tower to find out what it forgot, so allow two.
+    let radio = Radio.new(1, 0, 0)
+    sync_once(mut tower, mut command, mut radio)
+    sync_once(mut tower, mut command, mut radio)
+    assert tower.reports("boat 12", .Heading)[0].value == "east"
+    assert command.reports("boat 12", .Heading)[0].value == "east"
+}

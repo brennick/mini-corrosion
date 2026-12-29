@@ -1,0 +1,7 @@
+/// Mini Corrosion: shared state that survives bad networks.
+Package {
+    name: "minicorrosion"
+    version: "0.1.0"
+    src: "src"
+    entry: "minicorrosion.main"
+}

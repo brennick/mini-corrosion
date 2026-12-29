@@ -1,0 +1,70 @@
+/// Piece 9: nodes pass on which versions other nodes have, so a node can stop retrying without ever
+/// getting an answer itself. They only pass on what a node said it has, not what it was sent.
+namespace minicorrosion
+
+/// One report, and a node that has it.
+@derive(Eq, Hash, Show)
+pub struct Holder { pub node: Node, pub key: Key }
+
+/// Learns that a node has this version of a report, or a newer one.
+pub fn Store.learn(mut s: Store, node: Node, key: Key, version: u64) {
+    if node == s.node { return }
+    let holder = Holder { node, key: key.clone() }
+    let newer = if s.known.lookup(holder) is .Some(old) { version > old } else { true }
+    if newer { s.known.insert(move holder, version) }
+}
+
+/// Learns everything another node knows about who has what.
+pub fn Store.learn_all(mut s: Store, known: Map<Holder, u64>) {
+    for e in known.entries() { s.learn(e.0.node, e.0.key, e.1) }
+}
+
+/// Stops retrying what the receiver is known to have, up to the version it has.
+pub fn Outbox.confirm_known(mut o: Outbox, s: Store, receiver: Node) {
+    for e in s.known.entries() {
+        if e.0.node == receiver { o.confirm(Ack { key: e.0.key.clone(), version: e.1 }) }
+    }
+}
+
+test "the tower stops retrying once the command post has the latest, and not before" (seed: u64) {
+    for run in 0..50 {
+        let random = std.rand.seeded(seed * 100 + run)
+        let lossy = Radio.new(seed * 100 + run, 30, 0)
+        let tower = Store.new(.Tower)
+        let vehicle = Store.new(.Vehicle)
+        let command = Store.new(.Command)
+        let outbox = Outbox.new(60)
+        for step in 0..60 {
+            if random.below(3) == 0 {
+                let boat = "boat ${random.below(3)}"
+                tower.edit(boat, .Label, "label $step", .Tower)
+                let key = Key { boat, attribute: .Label, writer: .Tower }
+                outbox.add(tower.item(key, tower.fields.get(key)?), step * 1000)
+            }
+            // The tower and the command post never talk to each other.
+            match random.below(4) {
+                0 => sync_once(mut tower, mut vehicle, mut lossy)
+                1 => sync_once(mut vehicle, mut tower, mut lossy)
+                2 => sync_once(mut vehicle, mut command, mut lossy)
+                _ => sync_once(mut command, mut vehicle, mut lossy)
+            }
+            outbox.confirm_known(tower, .Command)
+
+            let retrying = [item.key.clone() for item in outbox.due(step * 1000, NO_LIMIT)]
+            for key in tower.fields.keys() {
+                if !retrying.contains(key) {
+                    assert command.fields.lookup(key) == tower.fields.lookup(key)
+                }
+            }
+        }
+
+        // The last sync with the command post is the one that tells the vehicle what it has.
+        let clean = Radio.new(1, 0, 0)
+        sync_once(mut tower, mut vehicle, mut clean)
+        sync_once(mut vehicle, mut command, mut clean)
+        sync_once(mut vehicle, mut command, mut clean)
+        sync_once(mut tower, mut vehicle, mut clean)
+        outbox.confirm_known(tower, .Command)
+        assert outbox.is_empty()
+    }
+}

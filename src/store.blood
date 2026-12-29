@@ -1,0 +1,214 @@
+/// Everything one node knows, stored one field at a time.
+namespace minicorrosion
+
+/// Deleted is an attribute like the others, so a delete syncs and retries like any other edit.
+@derive(Copy, Eq, Hash, Show)
+pub enum Attribute { Label, Heading, Deleted }
+
+/// One attribute of one boat, as reported by one node. Only that node ever edits it, so two nodes
+/// can disagree without overwriting each other.
+@derive(Eq, Hash, Show)
+pub struct Key { pub boat: str, pub attribute: Attribute, pub writer: Node }
+
+/// Whose report to show first. People know who a boat is. Sensors know where it is going.
+pub fn Attribute.trust_order(a: Attribute) -> Vec<Node> {
+    match a {
+        .Label => [.Command, .Tower, .Vehicle]
+        .Heading => [.Tower, .Vehicle, .Command]
+        .Deleted => [.Command, .Tower, .Vehicle]
+    }
+}
+
+/// One attribute with its value, ready to send. The seconds left are counted from when it is sent.
+/// None means it never expires.
+@derive(Eq, Show)
+pub struct Item { pub key: Key, pub field: Field, pub seconds_left: Option<u64> = .None }
+
+/// The clock is this node's own, in seconds. It may be wrong, so it is never compared with another
+/// node's. Deadlines are times on this clock. Known is the version other nodes are known to have.
+pub struct Store {
+    pub node: Node,
+    pub fields: Map<Key, Field>,
+    pub clock: u64 = 0,
+    pub deadlines: Map<Key, u64> = Map.new(),
+    pub known: Map<Holder, u64> = Map.new(),
+}
+
+pub fn Store.new(n: Node) -> Store { Store { fields: Map.new(), node: n } }
+
+/// A node edits its own report. The first edit creates it.
+pub fn Store.edit(mut s: Store, boat: str, attribute: Attribute, value: str, writer: Node) {
+    let key = Key { boat: boat.clone(), attribute, writer }
+    let field = if s.fields.get_view(key) is .Some(old) {
+        old.edit(value, writer)
+    } else {
+        Field.new(value, writer)
+    }
+    s.set_seconds_left(key, .None)
+    s.fields.insert(move key, field)
+}
+
+/// An edit that stops counting after a while unless the node makes a new one.
+pub fn Store.edit_for(mut s: Store, boat: str, attribute: Attribute, value: str, writer: Node, seconds: u64) {
+    s.edit(boat, attribute, value, writer)
+    s.set_seconds_left(Key { boat: boat.clone(), attribute, writer }, .Some(seconds))
+}
+
+/// Turns seconds left into a deadline on this node's own clock.
+fn Store.set_seconds_left(mut s: Store, key: Key, seconds_left: Option<u64>) {
+    if seconds_left is .Some(seconds) {
+        s.deadlines.insert(key.clone(), s.clock + seconds)
+    } else {
+        let _ = s.deadlines.remove(key)
+    }
+}
+
+/// How long a report still counts, or None if it never expires.
+pub fn Store.seconds_left(s: Store, key: Key) -> Option<u64> {
+    if s.deadlines.lookup(key) is .Some(deadline) {
+        .Some(deadline.saturating_sub(s.clock))
+    } else {
+        .None
+    }
+}
+
+/// A report ready to send, with only the time it still has.
+pub fn Store.item(s: Store, key: Key, field: Field) -> Item {
+    Item { key: key.clone(), field: field.clone(), seconds_left: s.seconds_left(key) }
+}
+
+/// A node takes its report back, for example when a sensor loses sight of the boat.
+pub fn Store.withdraw(mut s: Store, boat: str, attribute: Attribute, writer: Node) {
+    s.edit(boat, attribute, "", writer)
+}
+
+/// What every node currently says, most trusted first. Reports taken back or expired are left out.
+pub fn Store.reports(s: Store, boat: str, attribute: Attribute) -> Vec<Field> {
+    let reports: Vec<Field> = []
+    for writer in attribute.trust_order() {
+        let key = Key { boat: boat.clone(), attribute, writer }
+        if s.fields.lookup(key) is .Some(field) {
+            let expired = s.seconds_left(key) == .Some(0)
+            if field.value != "" && !expired { reports.push(field) }
+        }
+    }
+    reports
+}
+
+/// Reports that differ from the one on the map, so the operator can be told.
+pub fn Store.disagreements(s: Store, boat: str, attribute: Attribute) -> Vec<Field> {
+    let reports = s.reports(boat, attribute)
+    if reports.is_empty() { return [] }
+    [r.clone() for r in reports if r.value != reports[0].value]
+}
+
+/// Marks a boat as deleted. Its other fields stay, so nobody mistakes it for a new boat.
+pub fn Store.delete(mut s: Store, boat: str, writer: Node) {
+    s.edit(boat, .Deleted, "yes", writer)
+}
+
+pub fn Store.is_deleted(s: Store, boat: str) -> bool {
+    !s.reports(boat, .Deleted).is_empty()
+}
+
+/// The boats to show on the map: everything known that isn't marked as deleted.
+pub fn Store.boats(s: Store) -> Vec<str> {
+    let names: Vec<str> = []
+    for key in s.fields.keys() {
+        if !s.is_deleted(key.boat) && !names.contains(key.boat) { names.push(key.boat.clone()) }
+    }
+    names.sort()
+    names
+}
+
+/// Merges one item and confirms it. It confirms even an item it already had, because the last ack
+/// may have been lost.
+pub fn Store.merge(mut s: Store, item: Item) -> Ack {
+    let had_it = if s.fields.get_view(item.key) is .Some(mine) {
+        mine.stamp() == item.field.stamp()
+    } else {
+        false
+    }
+    let field = if s.fields.get_view(item.key) is .Some(mine) {
+        if item.key.writer == s.node && item.field.stamp().beats(mine.stamp()) {
+            Field { value: mine.value.clone(), version: item.field.version + 1, writer: s.node }
+        } else {
+            winner(mine, item.field)
+        }
+    } else {
+        item.field.clone()
+    }
+    // A repeat doesn't restart the countdown.
+    let took_theirs = !had_it && field.stamp() == item.field.stamp()
+    if took_theirs { s.set_seconds_left(item.key, item.seconds_left) }
+    s.fields.insert(item.key.clone(), field)
+    Ack { key: item.key.clone(), version: item.field.version }
+}
+
+pub fn Store.merge_all(mut s: Store, items: Vec<Item>) {
+    for item in items { let _ = s.merge(item) }
+}
+
+test "an operator's label survives any number of sensor guesses, and both are kept" {
+    let store = Store.new(.Command)
+    store.edit("boat", .Label, "friendly", .Command)
+    for guess in 0..100 { store.edit("boat", .Label, "guess $guess", .Tower) }
+    assert store.reports("boat", .Label)[0].value == "friendly"
+    assert [r.value.clone() for r in store.disagreements("boat", .Label)] == ["guess 99"]
+}
+
+test "an operator's heading only shows while no sensor has one" {
+    let store = Store.new(.Command)
+    store.edit("boat", .Heading, "north", .Tower)
+    store.edit("boat", .Heading, "south", .Command)
+    assert store.reports("boat", .Heading)[0].value == "north"
+    store.withdraw("boat", .Heading, .Tower)
+    assert store.reports("boat", .Heading)[0].value == "south"
+    store.edit("boat", .Heading, "east", .Tower)
+    assert store.reports("boat", .Heading)[0].value == "east"
+}
+
+test "a report lasts as long as it should, however wrong the clocks and however it travels" (seed: u64) {
+    for run in 0..50 {
+        let random = std.rand.seeded(seed * 100 + run)
+        let nodes = [Store.new(.Tower), Store.new(.Vehicle), Store.new(.Command)]
+        for i in 0..3 { nodes[i].clock = random.below(1000000) }
+        nodes[0].edit_for("boat", .Heading, "east", .Tower, 300)
+
+        // Time passes while the nodes hand the report around, sometimes back to one that had it.
+        let age: u64 = 0
+        for step in 0..10 {
+            let from = random.below(3)
+            let to = (from + 1 + random.below(2)) % 3
+            nodes[to].merge_all(nodes[from].send(nodes[from].fields.keys()))
+            let wait = random.below(70)
+            for i in 0..3 { nodes[i].clock = nodes[i].clock + wait }
+            age = age + wait
+            for node in nodes {
+                let has_it = node.fields.contains(heading("boat"))
+                let shows_it = !node.reports("boat", .Heading).is_empty()
+                assert shows_it == (has_it && age < 300)
+            }
+        }
+    }
+}
+
+test "time spent waiting to be retried comes off the seconds left" {
+    let tower = Store.new(.Tower)
+    tower.edit_for("boat", .Heading, "east", .Tower, 300)
+    let outbox = Outbox.new(60)
+    outbox.add(tower.item(heading("boat"), tower.fields.get(heading("boat"))?), 1000)
+    assert outbox.due(1000, NO_LIMIT)[0].seconds_left == .Some(300)
+    assert outbox.due(1100, NO_LIMIT)[0].seconds_left == .Some(200)
+    assert outbox.due(1299, NO_LIMIT)[0].seconds_left == .Some(1)
+    assert outbox.due(1300, NO_LIMIT).is_empty()
+}
+
+test "an operator's label and a delete marker never expire" {
+    let command = Store.new(.Command)
+    command.edit("boat 1", .Label, "friendly", .Command)
+    command.delete("boat 2", .Command)
+    command.clock = 365 * 24 * 60 * 60
+    assert command.reports("boat 1", .Label)[0].value == "friendly"
+    assert command.is_deleted("boat 2")
+}
